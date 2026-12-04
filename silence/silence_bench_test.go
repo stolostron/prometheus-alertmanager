@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/quartz"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
@@ -30,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/prometheus/alertmanager/eventrecorder"
+	"github.com/prometheus/alertmanager/labelset"
 	"github.com/prometheus/alertmanager/silence/silencepb"
 )
 
@@ -71,9 +71,7 @@ func benchmarkMutes(b *testing.B, totalSilences, matchingSilences int) {
 	silences, err := New(Options{Metrics: prometheus.NewRegistry()})
 	require.NoError(b, err)
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	silences.clock = clock
-	now := clock.Now()
+	now := time.Now()
 
 	// Calculate interval to intersperse matching silences
 	var interval int
@@ -95,7 +93,7 @@ func benchmarkMutes(b *testing.B, totalSilences, matchingSilences int) {
 					Pattern: "bar",
 				}},
 				StartsAt: timestamppb.New(now),
-				EndsAt:   timestamppb.New(now.Add(time.Minute)),
+				EndsAt:   timestamppb.New(now.Add(24 * time.Hour)),
 			}
 			matchingCreated++
 		} else {
@@ -107,7 +105,7 @@ func benchmarkMutes(b *testing.B, totalSilences, matchingSilences int) {
 					Pattern: "job" + strconv.Itoa(i),
 				}},
 				StartsAt: timestamppb.New(now),
-				EndsAt:   timestamppb.New(now.Add(time.Minute)),
+				EndsAt:   timestamppb.New(now.Add(24 * time.Hour)),
 			}
 		}
 		require.NoError(b, silences.Set(b.Context(), s))
@@ -115,8 +113,11 @@ func benchmarkMutes(b *testing.B, totalSilences, matchingSilences int) {
 
 	s := NewSilencer(silences, promslog.NewNopLogger(), eventrecorder.NopRecorder())
 
+	// Built once: in production the MuteStage passes the alert's precomputed
+	// fingerprint along with its labels, so hashing is not part of Mutes.
+	lset := labelset.FromModel(model.LabelSet{"foo": "bar"})
 	for b.Loop() {
-		s.Mutes(context.Background(), model.LabelSet{"foo": "bar"})
+		s.Mutes(context.Background(), lset)
 	}
 	b.StopTimer()
 }
@@ -140,9 +141,7 @@ func BenchmarkMutesIncremental(b *testing.B) {
 			silences, err := New(Options{Metrics: prometheus.NewRegistry()})
 			require.NoError(b, err)
 
-			clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-			silences.clock = clock
-			now := clock.Now()
+			now := time.Now()
 
 			// Create base set of silences - most don't match, some do
 			// This simulates a realistic production scenario
@@ -185,7 +184,7 @@ func BenchmarkMutesIncremental(b *testing.B) {
 
 			// Warm up: Establish cache state (cachedEntry.version = current version)
 			// This simulates a system that has been running for a while
-			lset := model.LabelSet{"service": "test", "instance": "instance1"}
+			lset := labelset.FromModel(model.LabelSet{"service": "test", "instance": "instance1"})
 			silencer.Mutes(context.Background(), lset)
 
 			// Benchmark: Measure Mutes() performance with incremental additions
@@ -263,9 +262,7 @@ func benchmarkQuery(b *testing.B, numSilences int) {
 	s, err := New(Options{Metrics: prometheus.NewRegistry()})
 	require.NoError(b, err)
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	s.clock = clock
-	now := clock.Now()
+	now := time.Now()
 
 	lset := model.LabelSet{"aaaa": "AAAA", "bbbb": "BBBB", "cccc": "CCCC"}
 
@@ -332,9 +329,7 @@ func benchmarkQueryParallel(b *testing.B, numSilences int) {
 	s, err := New(Options{Metrics: prometheus.NewRegistry()})
 	require.NoError(b, err)
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	s.clock = clock
-	now := clock.Now()
+	now := time.Now()
 
 	lset := model.LabelSet{"aaaa": "AAAA", "bbbb": "BBBB", "cccc": "CCCC"}
 
@@ -413,9 +408,7 @@ func benchmarkQueryWithConcurrentAdds(b *testing.B, initialSilences int, addRati
 	s, err := New(Options{Metrics: prometheus.NewRegistry()})
 	require.NoError(b, err)
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	s.clock = clock
-	now := clock.Now()
+	now := time.Now()
 
 	lset := model.LabelSet{"aaaa": "AAAA", "bbbb": "BBBB", "cccc": "CCCC"}
 
@@ -508,9 +501,7 @@ func benchmarkMutesParallel(b *testing.B, numSilences int) {
 	silences, err := New(Options{Metrics: prometheus.NewRegistry()})
 	require.NoError(b, err)
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	silences.clock = clock
-	now := clock.Now()
+	now := time.Now()
 
 	// Create silences that will match the alert
 	for range numSilences {
@@ -521,7 +512,7 @@ func benchmarkMutesParallel(b *testing.B, numSilences int) {
 				Pattern: "bar",
 			}},
 			StartsAt: timestamppb.New(now),
-			EndsAt:   timestamppb.New(now.Add(time.Minute)),
+			EndsAt:   timestamppb.New(now.Add(24 * time.Hour)),
 		}
 		require.NoError(b, silences.Set(b.Context(), s))
 	}
@@ -530,10 +521,12 @@ func benchmarkMutesParallel(b *testing.B, numSilences int) {
 
 	b.ResetTimer()
 
+	lset := labelset.FromModel(model.LabelSet{"foo": "bar"})
+
 	// Run Mutes in parallel
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			silencer.Mutes(b.Context(), model.LabelSet{"foo": "bar"})
+			silencer.Mutes(b.Context(), lset)
 		}
 	})
 }
@@ -567,8 +560,7 @@ func BenchmarkGC(b *testing.B) {
 func benchmarkGC(b *testing.B, numSilences int, expiredRatio float64) {
 	b.ReportAllocs()
 
-	clock := quartz.NewMock(b).WithLogger(quartz.NoOpLogger)
-	now := clock.Now()
+	now := time.Now()
 
 	numExpired := int(float64(numSilences) * expiredRatio)
 	numActive := numSilences - numExpired
@@ -623,7 +615,6 @@ func benchmarkGC(b *testing.B, numSilences int, expiredRatio float64) {
 			Metrics: prometheus.NewRegistry(),
 		})
 		require.NoError(b, err)
-		s.clock = clock
 
 		for _, sil := range sils {
 			s.st[sil.Silence.Id] = sil
@@ -643,5 +634,48 @@ func benchmarkGC(b *testing.B, numSilences int, expiredRatio float64) {
 		require.Len(b, s.st, numActive)
 		require.Len(b, s.mi, numActive)
 		b.StartTimer()
+	}
+}
+
+// BenchmarkCountState benchmarks counting silences by state, which is what the
+// alertmanager_silences gauges do on every scrape.
+func BenchmarkCountState(b *testing.B) {
+	b.Run("100 silences", func(b *testing.B) {
+		benchmarkCountState(b, 100)
+	})
+	b.Run("1000 silences", func(b *testing.B) {
+		benchmarkCountState(b, 1000)
+	})
+	b.Run("10000 silences", func(b *testing.B) {
+		benchmarkCountState(b, 10000)
+	})
+}
+
+func benchmarkCountState(b *testing.B, numSilences int) {
+	s, err := New(Options{Metrics: prometheus.NewRegistry()})
+	require.NoError(b, err)
+
+	now := time.Now()
+
+	for i := range numSilences {
+		sil := &silencepb.Silence{
+			Matchers: []*silencepb.Matcher{
+				{Type: silencepb.Matcher_EQUAL, Name: "aaaa", Pattern: strconv.Itoa(i)},
+			},
+			StartsAt:  timestamppb.New(now.Add(-time.Minute)),
+			EndsAt:    timestamppb.New(now.Add(time.Hour)),
+			UpdatedAt: timestamppb.New(now.Add(-time.Hour)),
+		}
+		require.NoError(b, s.Set(b.Context(), sil))
+	}
+
+	ctx := b.Context()
+
+	count, err := s.CountState(ctx, SilenceStateActive)
+	require.NoError(b, err)
+	require.Equal(b, numSilences, count)
+
+	for b.Loop() {
+		_, _ = s.CountState(ctx, SilenceStateActive)
 	}
 }

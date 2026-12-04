@@ -17,11 +17,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,16 +37,15 @@ import (
 
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
 
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/notify/test"
 	"github.com/prometheus/alertmanager/template"
-	"github.com/prometheus/alertmanager/types"
 )
 
 func TestPagerDutyRetryV1(t *testing.T) {
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			ServiceKey: commoncfg.Secret("01234567890123456789012345678901"),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
@@ -60,7 +63,7 @@ func TestPagerDutyRetryV1(t *testing.T) {
 
 func TestPagerDutyRetryV2(t *testing.T) {
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
@@ -76,13 +79,129 @@ func TestPagerDutyRetryV2(t *testing.T) {
 	}
 }
 
+func TestPagerDutyFailureReason(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		for _, tc := range []struct {
+			name           string
+			statusCode     int
+			expectedReason notify.Reason
+			expectedRetry  map[string]bool
+		}{
+			{
+				name:           "client error",
+				statusCode:     http.StatusBadRequest,
+				expectedReason: notify.ClientErrorReason,
+			},
+			{
+				name:           "authentication error",
+				statusCode:     http.StatusUnauthorized,
+				expectedReason: notify.AuthErrorReason,
+			},
+			{
+				name:           "forbidden response",
+				statusCode:     http.StatusForbidden,
+				expectedReason: notify.AuthErrorReason,
+				expectedRetry:  map[string]bool{"v1": true},
+			},
+			{
+				name:           "rate limited",
+				statusCode:     http.StatusTooManyRequests,
+				expectedReason: notify.RateLimitedReason,
+				expectedRetry:  map[string]bool{"v2": true},
+			},
+			{
+				name:           "server error",
+				statusCode:     http.StatusInternalServerError,
+				expectedReason: notify.ServerErrorReason,
+				expectedRetry:  map[string]bool{"v1": true, "v2": true},
+			},
+		} {
+			t.Run(version+"/"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.statusCode)
+				}))
+				defer srv.Close()
+
+				expectedReason := tc.expectedReason
+				cfg := &PagerdutyConfig{HTTPConfig: &commoncfg.HTTPClientConfig{}}
+				if version == "v1" {
+					cfg.ServiceKey = commoncfg.Secret("01234567890123456789012345678901")
+					if tc.statusCode == http.StatusForbidden {
+						expectedReason = notify.RateLimitedReason
+					}
+				} else {
+					u, err := url.Parse(srv.URL)
+					require.NoError(t, err)
+					cfg.RoutingKey = commoncfg.Secret("01234567890123456789012345678901")
+					cfg.URL = &amcommoncfg.URL{URL: u}
+				}
+
+				notifier, err := New(cfg, test.CreateTmpl(t), promslog.NewNopLogger())
+				require.NoError(t, err)
+				if version == "v1" {
+					notifier.apiV1 = srv.URL
+				}
+
+				ctx := notify.WithGroupKey(context.Background(), "1")
+				alrt := alert.New(model.Alert{
+					Labels:   model.LabelSet{"lbl1": "val1"},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false)
+
+				verdict := notifier.Notify(ctx, alrt)
+				require.Error(t, verdict.Err())
+				require.Equal(t, expectedReason, verdict.Reason())
+				require.Equal(t, tc.expectedRetry[version], verdict.ShouldRetry())
+			})
+		}
+	}
+}
+
+func TestPagerDutyRequestFailureReasons(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason notify.Reason
+	}{
+		{name: "transport", err: errors.New("connection failed"), reason: notify.RequestErrorReason},
+		{name: "cancellation", err: fmt.Errorf("transport: %w", context.Canceled), reason: notify.ContextCanceledReason},
+		{name: "deadline", err: fmt.Errorf("transport: %w", context.DeadlineExceeded), reason: notify.ContextDeadlineExceededReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			notifier, err := New(&PagerdutyConfig{
+				HTTPConfig: &commoncfg.HTTPClientConfig{},
+				RoutingKey: commoncfg.Secret("key"),
+				URL:        &amcommoncfg.URL{URL: &url.URL{Scheme: "http", Host: "pagerduty.invalid"}},
+			}, test.CreateTmpl(t), promslog.NewNopLogger())
+			require.NoError(t, err)
+			notifier.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, tc.err })
+
+			verdict := notifier.Notify(notify.WithGroupKey(context.Background(), "1"))
+			require.ErrorIs(t, verdict.Err(), tc.err)
+			require.True(t, verdict.ShouldRetry())
+			require.Equal(t, tc.reason, verdict.Reason())
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func TestPagerDutyRedactedURLV1(t *testing.T) {
 	ctx, u, fn := test.GetContextWithCancelingURL()
 	defer fn()
 
 	key := "01234567890123456789012345678901"
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			ServiceKey: commoncfg.Secret(key),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
@@ -101,7 +220,7 @@ func TestPagerDutyRedactedURLV2(t *testing.T) {
 
 	key := "01234567890123456789012345678901"
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			URL:        &amcommoncfg.URL{URL: u},
 			RoutingKey: commoncfg.Secret(key),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
@@ -125,7 +244,7 @@ func TestPagerDutyV1ServiceKeyFromFile(t *testing.T) {
 	defer fn()
 
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			ServiceKeyFile: f.Name(),
 			HTTPConfig:     &commoncfg.HTTPClientConfig{},
 		},
@@ -149,7 +268,7 @@ func TestPagerDutyV2RoutingKeyFromFile(t *testing.T) {
 	defer fn()
 
 	notifier, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			URL:            &amcommoncfg.URL{URL: u},
 			RoutingKeyFile: f.Name(),
 			HTTPConfig:     &commoncfg.HTTPClientConfig{},
@@ -162,7 +281,7 @@ func TestPagerDutyV2RoutingKeyFromFile(t *testing.T) {
 	test.AssertNotifyLeaksNoSecret(ctx, t, notifier, key)
 }
 
-func TestPagerDutyTemplating(t *testing.T) {
+func TestPagerDutyNotify(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dec := json.NewDecoder(r.Body)
 		out := make(map[string]any)
@@ -176,23 +295,25 @@ func TestPagerDutyTemplating(t *testing.T) {
 
 	for _, tc := range []struct {
 		title string
-		cfg   *config.PagerdutyConfig
+		cfg   *PagerdutyConfig
 
-		retry  bool
-		errMsg string
+		retry           bool
+		errMsg          string
+		reason          notify.Reason
+		withoutGroupKey bool
 	}{
 		{
 			title: "full-blown legacy message",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
-				Images: []config.PagerdutyImage{
+				Images: []PagerdutyImage{
 					{
 						Src:  "{{ .Status }}",
 						Alt:  "{{ .Status }}",
 						Href: "{{ .Status }}",
 					},
 				},
-				Links: []config.PagerdutyLink{
+				Links: []PagerdutyLink{
 					{
 						Href: "{{ .Status }}",
 						Text: "{{ .Status }}",
@@ -208,16 +329,16 @@ func TestPagerDutyTemplating(t *testing.T) {
 		},
 		{
 			title: "full-blown legacy message",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
-				Images: []config.PagerdutyImage{
+				Images: []PagerdutyImage{
 					{
 						Src:  "{{ .Status }}",
 						Alt:  "{{ .Status }}",
 						Href: "{{ .Status }}",
 					},
 				},
-				Links: []config.PagerdutyLink{
+				Links: []PagerdutyLink{
 					{
 						Href: "{{ .Status }}",
 						Text: "{{ .Status }}",
@@ -233,7 +354,7 @@ func TestPagerDutyTemplating(t *testing.T) {
 		},
 		{
 			title: "nested details",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 				Details: map[string]any{
 					"a": map[string]any{
@@ -251,7 +372,7 @@ func TestPagerDutyTemplating(t *testing.T) {
 		},
 		{
 			title: "nested details with template error",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 				Details: map[string]any{
 					"a": map[string]any{
@@ -264,10 +385,11 @@ func TestPagerDutyTemplating(t *testing.T) {
 				},
 			},
 			errMsg: "failed to render details: template: :1: unclosed action",
+			reason: notify.TemplateErrorReason,
 		},
 		{
 			title: "details with templating errors",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 				Details: map[string]any{
 					"firing":       `{{ .Alerts.Firing | toJson`,
@@ -277,36 +399,61 @@ func TestPagerDutyTemplating(t *testing.T) {
 				},
 			},
 			errMsg: "failed to render details: template: :1: unclosed action",
+			reason: notify.TemplateErrorReason,
 		},
 		{
 			title: "v2 message with templating errors",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 				Severity:   "{{ ",
 			},
 			errMsg: "failed to template",
+			reason: notify.TemplateErrorReason,
 		},
 		{
 			title: "v1 message with templating errors",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				ServiceKey: commoncfg.Secret("01234567890123456789012345678901"),
 				Client:     "{{ ",
 			},
 			errMsg: "failed to template",
+			reason: notify.TemplateErrorReason,
 		},
 		{
 			title: "routing key cannot be empty",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				RoutingKey: commoncfg.Secret(`{{ "" }}`),
 			},
 			errMsg: "routing key cannot be empty",
+			reason: notify.ConfigErrorReason,
 		},
 		{
 			title: "service_key cannot be empty",
-			cfg: &config.PagerdutyConfig{
+			cfg: &PagerdutyConfig{
 				ServiceKey: commoncfg.Secret(`{{ "" }}`),
 			},
 			errMsg: "service key cannot be empty",
+			reason: notify.ConfigErrorReason,
+		},
+		{
+			title:  "missing group key",
+			cfg:    &PagerdutyConfig{RoutingKey: commoncfg.Secret("key")},
+			errMsg: "group key missing", reason: notify.MissingContextReason, withoutGroupKey: true,
+		},
+		{
+			title:  "unreadable service key file",
+			cfg:    &PagerdutyConfig{ServiceKeyFile: filepath.Join(t.TempDir(), "missing-key")},
+			errMsg: "failed to read service key", reason: notify.FileReadErrorReason,
+		},
+		{
+			title:  "unreadable routing key file",
+			cfg:    &PagerdutyConfig{RoutingKeyFile: filepath.Join(t.TempDir(), "missing-key")},
+			errMsg: "failed to read routing key", reason: notify.FileReadErrorReason,
+		},
+		{
+			title:  "message encoding",
+			cfg:    &PagerdutyConfig{RoutingKey: commoncfg.Secret("key"), Details: map[string]any{"invalid": math.NaN()}},
+			errMsg: "failed to encode PagerDuty message", reason: notify.EncodingErrorReason,
 		},
 	} {
 		t.Run(tc.title, func(t *testing.T) {
@@ -319,26 +466,27 @@ func TestPagerDutyTemplating(t *testing.T) {
 			}
 
 			ctx := context.Background()
-			ctx = notify.WithGroupKey(ctx, "1")
+			if !tc.withoutGroupKey {
+				ctx = notify.WithGroupKey(ctx, "1")
+			}
 
-			ok, err := pd.Notify(ctx, []*types.Alert{
-				{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"lbl1": "val1",
-						},
-						StartsAt: time.Now(),
-						EndsAt:   time.Now().Add(time.Hour),
+			verdict := pd.Notify(ctx, []*alert.Alert{
+				alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"lbl1": "val1",
 					},
-				},
+					StartsAt: time.Now(),
+					EndsAt:   time.Now().Add(time.Hour),
+				}, time.Time{}, false),
 			}...)
 			if tc.errMsg == "" {
-				require.NoError(t, err)
+				require.NoError(t, verdict.Err())
 			} else {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.errMsg)
+				require.Error(t, verdict.Err())
+				require.Contains(t, verdict.Err().Error(), tc.errMsg)
 			}
-			require.Equal(t, tc.retry, ok)
+			require.Equal(t, tc.retry, verdict.ShouldRetry())
+			require.Equal(t, tc.reason, verdict.Reason())
 		})
 	}
 }
@@ -398,7 +546,7 @@ func TestEventSizeEnforcement(t *testing.T) {
 	}
 
 	notifierV1, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			ServiceKey: commoncfg.Secret("01234567890123456789012345678901"),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
@@ -421,7 +569,7 @@ func TestEventSizeEnforcement(t *testing.T) {
 	}
 
 	notifierV2, err := New(
-		&config.PagerdutyConfig{
+		&PagerdutyConfig{
 			RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
@@ -445,7 +593,7 @@ func TestPagerDutyEmptySrcHref(t *testing.T) {
 		Links       []pagerDutyLink
 	}
 
-	images := []config.PagerdutyImage{
+	images := []PagerdutyImage{
 		{
 			Src:  "",
 			Alt:  "Empty src",
@@ -463,7 +611,7 @@ func TestPagerDutyEmptySrcHref(t *testing.T) {
 		},
 	}
 
-	links := []config.PagerdutyLink{
+	links := []PagerdutyLink{
 		{
 			Href: "",
 			Text: "Empty href",
@@ -479,11 +627,7 @@ func TestPagerDutyEmptySrcHref(t *testing.T) {
 		if image.Src == "" {
 			continue
 		}
-		expectedImages = append(expectedImages, pagerDutyImage{
-			Src:  image.Src,
-			Alt:  image.Alt,
-			Href: image.Href,
-		})
+		expectedImages = append(expectedImages, pagerDutyImage(image))
 	}
 
 	expectedLinks := make([]pagerDutyLink, 0, len(links))
@@ -533,7 +677,7 @@ func TestPagerDutyEmptySrcHref(t *testing.T) {
 	url, err := url.Parse(server.URL)
 	require.NoError(t, err)
 
-	pagerDutyConfig := config.PagerdutyConfig{
+	pagerDutyConfig := PagerdutyConfig{
 		HTTPConfig: &commoncfg.HTTPClientConfig{},
 		RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 		URL:        &amcommoncfg.URL{URL: url},
@@ -547,18 +691,16 @@ func TestPagerDutyEmptySrcHref(t *testing.T) {
 	ctx := context.Background()
 	ctx = notify.WithGroupKey(ctx, "1")
 
-	_, err = pagerDuty.Notify(ctx, []*types.Alert{
-		{
-			Alert: model.Alert{
-				Labels: model.LabelSet{
-					"lbl1": "val1",
-				},
-				StartsAt: time.Now(),
-				EndsAt:   time.Now().Add(time.Hour),
+	verdict := pagerDuty.Notify(ctx, []*alert.Alert{
+		alert.New(model.Alert{
+			Labels: model.LabelSet{
+				"lbl1": "val1",
 			},
-		},
+			StartsAt: time.Now(),
+			EndsAt:   time.Now().Add(time.Hour),
+		}, time.Time{}, false),
 	}...)
-	require.NoError(t, err)
+	require.NoError(t, verdict.Err())
 }
 
 func TestPagerDutyTimeout(t *testing.T) {
@@ -571,16 +713,14 @@ func TestPagerDutyTimeout(t *testing.T) {
 		Links       []pagerDutyLink
 	}
 
-	tests := map[string]struct {
+	for name, tt := range map[string]struct {
 		latency time.Duration
 		timeout time.Duration
 		wantErr bool
 	}{
 		"success": {latency: 100 * time.Millisecond, timeout: 120 * time.Millisecond, wantErr: false},
 		"error":   {latency: 100 * time.Millisecond, timeout: 80 * time.Millisecond, wantErr: true},
-	}
-
-	for name, tt := range tests {
+	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(
 				func(w http.ResponseWriter, r *http.Request) {
@@ -601,7 +741,7 @@ func TestPagerDutyTimeout(t *testing.T) {
 			u, err := url.Parse(srv.URL)
 			require.NoError(t, err)
 
-			cfg := config.PagerdutyConfig{
+			cfg := PagerdutyConfig{
 				HTTPConfig: &commoncfg.HTTPClientConfig{},
 				RoutingKey: commoncfg.Secret("01234567890123456789012345678901"),
 				URL:        &amcommoncfg.URL{URL: u},
@@ -613,17 +753,21 @@ func TestPagerDutyTimeout(t *testing.T) {
 
 			ctx := context.Background()
 			ctx = notify.WithGroupKey(ctx, "1")
-			alert := &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"lbl1": "val1",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alrt := alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"lbl1": "val1",
 				},
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false)
+			verdict := pd.Notify(ctx, alrt)
+			require.Equal(t, tt.wantErr, verdict.Err() != nil)
+			expectedReason := notify.DefaultReason
+			if tt.wantErr {
+				expectedReason = notify.ContextDeadlineExceededReason
 			}
-			_, err = pd.Notify(ctx, alert)
-			require.Equal(t, tt.wantErr, err != nil)
+			require.Equal(t, expectedReason, verdict.Reason())
+			require.Equal(t, tt.wantErr, verdict.ShouldRetry())
 		})
 	}
 }
@@ -872,7 +1016,7 @@ func TestRenderDetails(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			n := &Notifier{
-				conf: &config.PagerdutyConfig{
+				conf: &PagerdutyConfig{
 					Details: tt.args.details,
 				},
 				tmpl: test.CreateTmpl(t),

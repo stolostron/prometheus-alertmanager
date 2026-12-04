@@ -15,15 +15,23 @@ package notify
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/alertmanager/template"
 )
 
 func TestTruncate(t *testing.T) {
@@ -93,6 +101,14 @@ func TestTruncate(t *testing.T) {
 			runes: expect{out: "❤️✅🚀🔥❌❤️✅🚀🔥❌❤️✅🚀🔥❌…", trunc: true},
 			bytes: expect{out: "❤️✅🚀…", trunc: true},
 		},
+		{
+			// Two runes, eight bytes: the byte budget left for the text is
+			// larger than the number of runes to pick it from.
+			in:    "😀😀",
+			n:     7,
+			runes: expect{out: "😀😀", trunc: false},
+			bytes: expect{out: "😀…", trunc: true},
+		},
 	}
 
 	type truncateFunc func(string, int) (string, bool)
@@ -121,6 +137,38 @@ func TestTruncate(t *testing.T) {
 				require.Equal(t, truncated, trunc)
 			})
 		}
+	}
+}
+
+// TestTruncateInBytesFewerRunesThanBytes checks multibyte input whose byte
+// count exceeds the limit while its rune count does not.
+func TestTruncateInBytesFewerRunesThanBytes(t *testing.T) {
+	const n = 7439
+
+	for _, tc := range []struct {
+		name  string
+		char  string
+		count int
+	}{
+		{name: "two-byte runes", char: "д", count: 3720},
+		{name: "three-byte runes", char: "世", count: 2600},
+		{name: "four-byte runes", char: "😀", count: 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := strings.Repeat(tc.char, tc.count)
+			require.Greater(t, len(in), n, "the input must be over the byte limit")
+			require.Less(t, len([]rune(in)), n, "the input must hold fewer runes than the byte limit")
+
+			out, truncated := TruncateInBytes(in, n)
+			require.True(t, truncated)
+			require.LessOrEqual(t, len(out), n)
+			require.True(t, strings.HasSuffix(out, truncationMarker))
+
+			kept := strings.TrimSuffix(out, truncationMarker)
+			require.True(t, strings.HasPrefix(in, kept), "the kept text must be a prefix of the input")
+			require.Len(t, []rune(kept), (n-len(truncationMarker))/len(tc.char),
+				"the kept text must hold as many whole runes as the byte budget allows")
+		})
 	}
 }
 
@@ -213,6 +261,111 @@ func TestRetrierCheck(t *testing.T) {
 				return
 			}
 			require.EqualError(t, err, tc.expectedErr)
+		})
+	}
+}
+
+func TestGetTemplateDataWithRouteLabels(t *testing.T) {
+	tmpl, err := template.New()
+	require.NoError(t, err)
+	tmpl.ExternalURL = &url.URL{Scheme: "http", Host: "example.com"}
+
+	// A route label value containing template metacharacters: the dispatcher
+	// has already rendered route labels, so GetTemplateData must mark them
+	// rendered and the routeLabels function must return them verbatim rather
+	// than executing them a second time.
+	ctx := context.Background()
+	ctx = WithReceiverName(ctx, "test-receiver")
+	ctx = WithGroupKey(ctx, "test-key")
+	ctx = WithGroupLabels(ctx, model.LabelSet{"alertname": "Test"})
+	ctx = WithNotificationReason(ctx, ReasonFirstNotification)
+	ctx = WithRouteLabels(ctx, model.LabelSet{
+		"team": "ops",
+		"desc": "value is {{ $value }}",
+	})
+
+	data := GetTemplateData(ctx, tmpl, nil, promslog.NewNopLogger())
+
+	require.Equal(t, "ops", data.RouteLabels["team"])
+	require.Equal(t, "value is {{ $value }}", data.RouteLabels["desc"])
+
+	// The routeLabels template function returns the values verbatim.
+	got, err := tmpl.ExecuteTextString(`{{ routeLabels "team" }}|{{ routeLabels "desc" }}`, data)
+	require.NoError(t, err)
+	require.Equal(t, "ops|value is {{ $value }}", got)
+}
+
+func TestGetFailureReasonFromStatusCode(t *testing.T) {
+	for _, tc := range []struct {
+		statusCode int
+		expected   Reason
+	}{
+		{http.StatusUnauthorized, AuthErrorReason},
+		{http.StatusForbidden, AuthErrorReason},
+		{http.StatusTooManyRequests, RateLimitedReason},
+		{http.StatusBadRequest, ClientErrorReason},
+		{http.StatusNotFound, ClientErrorReason},
+		{http.StatusInternalServerError, ServerErrorReason},
+		{http.StatusServiceUnavailable, ServerErrorReason},
+		{http.StatusOK, DefaultReason},
+		{http.StatusMovedPermanently, DefaultReason},
+	} {
+		t.Run(http.StatusText(tc.statusCode), func(t *testing.T) {
+			require.Equal(t, tc.expected, GetFailureReasonFromStatusCode(tc.statusCode))
+		})
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	received := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	// A client whose clock trails the server's must still get the delay right.
+	serverNow := received.Add(time.Minute)
+
+	header := func(retryAfter, date string) http.Header {
+		h := http.Header{}
+		if retryAfter != "" {
+			h.Set("Retry-After", retryAfter)
+		}
+		if date != "" {
+			h.Set("Date", date)
+		}
+		return h
+	}
+
+	for _, tc := range []struct {
+		name     string
+		header   http.Header
+		expected time.Duration
+	}{
+		{name: "absent", header: header("", ""), expected: 0},
+		{name: "valid integer", header: header("30", ""), expected: 30 * time.Second},
+		{name: "non-integer", header: header("abc", ""), expected: 0},
+		{name: "negative", header: header("-5", ""), expected: 0},
+		{name: "zero", header: header("0", ""), expected: 0},
+		{name: "float value", header: header("1.5", ""), expected: 0},
+		{
+			name:     "date against server clock",
+			header:   header(serverNow.Add(30*time.Second).Format(http.TimeFormat), serverNow.Format(http.TimeFormat)),
+			expected: 30 * time.Second,
+		},
+		{
+			name:     "date without Date header",
+			header:   header(received.Add(30*time.Second).Format(http.TimeFormat), ""),
+			expected: 30 * time.Second,
+		},
+		{
+			name:     "date with unparseable Date header",
+			header:   header(received.Add(30*time.Second).Format(http.TimeFormat), "not a date"),
+			expected: 30 * time.Second,
+		},
+		{
+			name:     "date already elapsed",
+			header:   header(serverNow.Add(-30*time.Second).Format(http.TimeFormat), serverNow.Format(http.TimeFormat)),
+			expected: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, ParseRetryAfter(tc.header, received))
 		})
 	}
 }

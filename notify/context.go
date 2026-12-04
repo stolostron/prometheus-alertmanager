@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/common/model"
 
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/nflog"
 	"github.com/prometheus/alertmanager/pkg/labels"
 )
@@ -36,13 +37,14 @@ const (
 	keyNow
 	keyMuteTimeIntervals
 	keyActiveTimeIntervals
-	keyRouteID
 	keyNflogStore
 	keyNotificationReason
 	keyMutedAlerts
 	keyAggrGroupID
 	keyFlushID
 	keyGroupMatchers
+	keyRouteLabels
+	keyMutedAlertDetails
 )
 
 // WithReceiverName populates a context with a receiver name.
@@ -70,6 +72,11 @@ func WithGroupLabels(ctx context.Context, lset model.LabelSet) context.Context {
 	return context.WithValue(ctx, keyGroupLabels, lset)
 }
 
+// WithRouteLabels populates a context with route labels.
+func WithRouteLabels(ctx context.Context, rl model.LabelSet) context.Context {
+	return context.WithValue(ctx, keyRouteLabels, rl)
+}
+
 // WithNow populates a context with a now timestamp.
 func WithNow(ctx context.Context, t time.Time) context.Context {
 	return context.WithValue(ctx, keyNow, t)
@@ -88,11 +95,6 @@ func WithMuteTimeIntervals(ctx context.Context, mt []string) context.Context {
 // WithActiveTimeIntervals populates a context with a slice of active time names.
 func WithActiveTimeIntervals(ctx context.Context, at []string) context.Context {
 	return context.WithValue(ctx, keyActiveTimeIntervals, at)
-}
-
-// WithRouteID populates a context with the route ID.
-func WithRouteID(ctx context.Context, routeID string) context.Context {
-	return context.WithValue(ctx, keyRouteID, routeID)
 }
 
 // WithNotificationReason populates a context with a NotifyReason.
@@ -125,6 +127,13 @@ func GroupKey(ctx context.Context) (string, bool) {
 // second argument is false.
 func GroupLabels(ctx context.Context) (model.LabelSet, bool) {
 	v, ok := ctx.Value(keyGroupLabels).(model.LabelSet)
+	return v, ok
+}
+
+// RouteLabels extracts route labels from the context. Iff none exists, the
+// second argument is false.
+func RouteLabels(ctx context.Context) (model.LabelSet, bool) {
+	v, ok := ctx.Value(keyRouteLabels).(model.LabelSet)
 	return v, ok
 }
 
@@ -163,13 +172,6 @@ func ActiveTimeIntervalNames(ctx context.Context) ([]string, bool) {
 	return v, ok
 }
 
-// RouteID extracts a RouteID from the context. Iff none exists, the
-// // second argument is false.
-func RouteID(ctx context.Context) (string, bool) {
-	v, ok := ctx.Value(keyRouteID).(string)
-	return v, ok
-}
-
 // NotificationReason extracts a NotifyReason from the context.
 func NotificationReason(ctx context.Context) (NotifyReason, bool) {
 	v, ok := ctx.Value(keyNotificationReason).(NotifyReason)
@@ -184,6 +186,19 @@ func WithMutedAlerts(ctx context.Context, alerts map[uint64]struct{}) context.Co
 // MutedAlerts extracts a set of muted alert hashes from the context.
 func MutedAlerts(ctx context.Context) (map[uint64]struct{}, bool) {
 	v, ok := ctx.Value(keyMutedAlerts).(map[uint64]struct{})
+	return v, ok
+}
+
+func withMutedAlertDetails(ctx context.Context, alerts []*alert.Alert) context.Context {
+	existing, _ := mutedAlertDetails(ctx)
+	results := make([]*alert.Alert, 0, len(existing)+len(alerts))
+	results = append(results, existing...)
+	results = append(results, alerts...)
+	return context.WithValue(ctx, keyMutedAlertDetails, results)
+}
+
+func mutedAlertDetails(ctx context.Context) ([]*alert.Alert, bool) {
+	v, ok := ctx.Value(keyMutedAlertDetails).([]*alert.Alert)
 	return v, ok
 }
 

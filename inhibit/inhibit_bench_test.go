@@ -25,11 +25,12 @@ import (
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/alertmanager/alert"
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
 	"github.com/prometheus/alertmanager/eventrecorder"
+	"github.com/prometheus/alertmanager/labelset"
 	"github.com/prometheus/alertmanager/pkg/labels"
 	"github.com/prometheus/alertmanager/provider/mem"
-	"github.com/prometheus/alertmanager/types"
 )
 
 // BenchmarkMutes benchmarks the Mutes method for the Muter interface
@@ -62,6 +63,9 @@ func BenchmarkMutes(b *testing.B) {
 	b.Run("1 inhibition rule, 10000 inhibiting alerts", func(b *testing.B) {
 		benchmarkMutes(b, allRulesMatchBenchmark(b, 1, 10000))
 	})
+	b.Run("1 inhibition rule, 10000 same-equal alerts, source-only candidate", func(b *testing.B) {
+		benchmarkMutes(b, sameEqualSourceOnlyBenchmark(b, 10000))
+	})
 	b.Run("100 inhibition rules, 1000 inhibiting alerts", func(b *testing.B) {
 		benchmarkMutes(b, allRulesMatchBenchmark(b, 100, 1000))
 	})
@@ -87,9 +91,9 @@ type benchmarkOptions struct {
 	newRuleFunc func(idx int) amcommoncfg.InhibitRule
 	// newAlertsFunc creates the inhibiting alerts for each inhibition rule.
 	// It is called n times.
-	newAlertsFunc func(idx int, r amcommoncfg.InhibitRule) []types.Alert
+	newAlertsFunc func(idx int, r amcommoncfg.InhibitRule) []*alert.Alert
 	// benchFunc runs the benchmark.
-	benchFunc func(mutesFunc func(context.Context, model.LabelSet) bool) error
+	benchFunc func(mutesFunc func(context.Context, labelset.LabelSet) bool) error
 }
 
 // allRulesMatchBenchmark returns a new benchmark where all inhibition rules
@@ -106,6 +110,9 @@ type benchmarkOptions struct {
 //
 // It expects dst=0 to be muted and will fail if not.
 func allRulesMatchBenchmark(b *testing.B, numInhibitionRules, numInhibitingAlerts int) benchmarkOptions {
+	// Built once: in production the MuteStage passes the alert's precomputed
+	// fingerprint along with its labels, so hashing is not part of Mutes.
+	target := labelset.FromModel(model.LabelSet{"dst": "0"})
 	return benchmarkOptions{
 		n: numInhibitionRules,
 		newRuleFunc: func(idx int) amcommoncfg.InhibitRule {
@@ -118,22 +125,71 @@ func allRulesMatchBenchmark(b *testing.B, numInhibitionRules, numInhibitingAlert
 				},
 			}
 		},
-		newAlertsFunc: func(idx int, _ amcommoncfg.InhibitRule) []types.Alert {
-			var alerts []types.Alert
+		newAlertsFunc: func(idx int, _ amcommoncfg.InhibitRule) []*alert.Alert {
+			var alerts []*alert.Alert
 			for i := range numInhibitingAlerts {
-				alerts = append(alerts, types.Alert{
-					Alert: model.Alert{
-						Labels: model.LabelSet{
-							"src": model.LabelValue(strconv.Itoa(idx)),
-							"idx": model.LabelValue(strconv.Itoa(i)),
-						},
+				alerts = append(alerts, alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"src": model.LabelValue(strconv.Itoa(idx)),
+						"idx": model.LabelValue(strconv.Itoa(i)),
 					},
-				})
+				}, time.Time{}, false))
 			}
 			return alerts
-		}, benchFunc: func(mutesFunc func(context.Context, model.LabelSet) bool) error {
-			if ok := mutesFunc(context.Background(), model.LabelSet{"dst": "0"}); !ok {
+		}, benchFunc: func(mutesFunc func(context.Context, labelset.LabelSet) bool) error {
+			if ok := mutesFunc(context.Background(), target); !ok {
 				return errors.New("expected dst=0 to be muted")
+			}
+			return nil
+		},
+	}
+}
+
+func sameEqualSourceOnlyBenchmark(b *testing.B, numInhibitingAlerts int) benchmarkOptions {
+	now := time.Now()
+
+	// Built once: in production the MuteStage passes the alert's precomputed
+	// fingerprint along with its labels, so hashing is not part of Mutes.
+	target := labelset.FromModel(model.LabelSet{"src": "1", "dst": "1", "eq": "1"})
+	return benchmarkOptions{
+		n: 1,
+		newRuleFunc: func(_ int) amcommoncfg.InhibitRule {
+			return amcommoncfg.InhibitRule{
+				SourceMatchers: amcommoncfg.Matchers{
+					mustNewMatcher(b, labels.MatchEqual, "src", "1"),
+				},
+				TargetMatchers: amcommoncfg.Matchers{
+					mustNewMatcher(b, labels.MatchEqual, "dst", "1"),
+				},
+				Equal: []string{"eq"},
+			}
+		},
+		newAlertsFunc: func(_ int, _ amcommoncfg.InhibitRule) []*alert.Alert {
+			alerts := make([]*alert.Alert, 0, numInhibitingAlerts+1)
+			for i := range numInhibitingAlerts {
+				alerts = append(alerts, alert.New(model.Alert{
+					Labels: model.LabelSet{
+						"src": model.LabelValue("1"),
+						"eq":  model.LabelValue("1"),
+						"idx": model.LabelValue(strconv.Itoa(i)),
+					},
+					EndsAt: now.Add(time.Hour),
+				}, time.Time{}, false))
+			}
+			alerts = append(alerts, alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"src": model.LabelValue("1"),
+					"dst": model.LabelValue("1"),
+					"eq":  model.LabelValue("1"),
+					"idx": model.LabelValue("two-sided"),
+				},
+				EndsAt: now.Add(2 * time.Hour),
+			}, time.Time{}, false))
+			return alerts
+		},
+		benchFunc: func(mutesFunc func(context.Context, labelset.LabelSet) bool) error {
+			if ok := mutesFunc(context.Background(), target); !ok {
+				return errors.New("expected source-and-target alert to be muted by a source-only alert")
 			}
 			return nil
 		},
@@ -149,6 +205,9 @@ func allRulesMatchBenchmark(b *testing.B, numInhibitionRules, numInhibitingAlert
 //
 // It expects dst=0 to be muted and will fail if not.
 func lastRuleMatchesBenchmark(b *testing.B, n int) benchmarkOptions {
+	// Built once: in production the MuteStage passes the alert's precomputed
+	// fingerprint along with its labels, so hashing is not part of Mutes.
+	target := labelset.FromModel(model.LabelSet{"dst": "0"})
 	return benchmarkOptions{
 		n: n,
 		newRuleFunc: func(idx int) amcommoncfg.InhibitRule {
@@ -161,20 +220,18 @@ func lastRuleMatchesBenchmark(b *testing.B, n int) benchmarkOptions {
 				},
 			}
 		},
-		newAlertsFunc: func(idx int, _ amcommoncfg.InhibitRule) []types.Alert {
+		newAlertsFunc: func(idx int, _ amcommoncfg.InhibitRule) []*alert.Alert {
 			// Do not create an alert unless it is the last inhibition rule.
 			if idx < n-1 {
 				return nil
 			}
-			return []types.Alert{{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"src": model.LabelValue(strconv.Itoa(idx)),
-					},
+			return []*alert.Alert{alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"src": model.LabelValue(strconv.Itoa(idx)),
 				},
-			}}
-		}, benchFunc: func(mutesFunc func(context.Context, model.LabelSet) bool) error {
-			if ok := mutesFunc(context.Background(), model.LabelSet{"dst": "0"}); !ok {
+			}, time.Time{}, false)}
+		}, benchFunc: func(mutesFunc func(context.Context, labelset.LabelSet) bool) error {
+			if ok := mutesFunc(context.Background(), target); !ok {
 				return errors.New("expected dst=0 to be muted")
 			}
 			return nil
@@ -192,8 +249,7 @@ func benchmarkMutes(b *testing.B, opts benchmarkOptions) {
 
 	alerts, rules := benchmarkFromOptions(opts)
 	for _, a := range alerts {
-		tmp := a
-		if err = s.Put(context.Background(), &tmp); err != nil {
+		if err = s.Put(context.Background(), a); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -210,9 +266,9 @@ func benchmarkMutes(b *testing.B, opts benchmarkOptions) {
 	}
 }
 
-func benchmarkFromOptions(opts benchmarkOptions) ([]types.Alert, []amcommoncfg.InhibitRule) {
+func benchmarkFromOptions(opts benchmarkOptions) ([]*alert.Alert, []amcommoncfg.InhibitRule) {
 	var (
-		alerts = make([]types.Alert, 0, opts.n)
+		alerts = make([]*alert.Alert, 0, opts.n)
 		rules  = make([]amcommoncfg.InhibitRule, 0, opts.n)
 	)
 	for i := 0; i < opts.n; i++ {

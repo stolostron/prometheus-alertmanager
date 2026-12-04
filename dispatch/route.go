@@ -16,7 +16,7 @@ package dispatch
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +36,7 @@ var DefaultRouteOpts = RouteOpts{
 	GroupBy:           map[model.LabelName]struct{}{},
 	GroupByAll:        false,
 	MuteTimeIntervals: []string{},
+	Labels:            model.LabelSet{},
 }
 
 // A Route is a node that contains definitions of how to handle alerts.
@@ -72,6 +73,15 @@ func newRoute(cr *config.Route, parent *Route, counter *int) *Route {
 		opts = parent.RouteOpts
 	}
 
+	// Merge parent route labels and cr.Labels into opts.Labels. Always merge
+	// into a fresh LabelSet so we never mutate the parent's map.
+	if len(cr.Labels) != 0 {
+		merged := model.LabelSet{}
+		maps.Copy(merged, opts.Labels)
+		maps.Copy(merged, cr.Labels)
+		opts.Labels = merged
+	}
+
 	if cr.Receiver != "" {
 		opts.Receiver = cr.Receiver
 	}
@@ -98,33 +108,7 @@ func newRoute(cr *config.Route, parent *Route, counter *int) *Route {
 		opts.RepeatInterval = time.Duration(*cr.RepeatInterval)
 	}
 
-	// Build matchers.
-	var matchers labels.Matchers
-
-	// cr.Match will be deprecated. This for loop appends matchers.
-	for ln, lv := range cr.Match {
-		matcher, err := labels.NewMatcher(labels.MatchEqual, ln, lv)
-		if err != nil {
-			// This error must not happen because the config already validates the yaml.
-			panic(err)
-		}
-		matchers = append(matchers, matcher)
-	}
-
-	// cr.MatchRE will be deprecated. This for loop appends regex matchers.
-	for ln, lv := range cr.MatchRE {
-		matcher, err := labels.NewMatcher(labels.MatchRegexp, ln, lv.String())
-		if err != nil {
-			// This error must not happen because the config already validates the yaml.
-			panic(err)
-		}
-		matchers = append(matchers, matcher)
-	}
-
-	// We append the new-style matchers. This can be simplified once the deprecated matcher syntax is removed.
-	matchers = append(matchers, cr.Matchers...)
-
-	sort.Sort(matchers)
+	matchers := cr.AllMatchers()
 
 	opts.MuteTimeIntervals = cr.MuteTimeIntervals
 	opts.ActiveTimeIntervals = cr.ActiveTimeIntervals
@@ -249,6 +233,9 @@ type RouteOpts struct {
 
 	// A list of time intervals for which the route is active.
 	ActiveTimeIntervals []string
+
+	// Merged labels from this route and all of its parent routes.
+	Labels model.LabelSet
 }
 
 func (ro *RouteOpts) String() string {

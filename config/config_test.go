@@ -26,9 +26,10 @@ import (
 	commoncfg "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
+	"github.com/prometheus/alertmanager/notify/email"
 )
 
 func TestLoadEmptyString(t *testing.T) {
@@ -43,6 +44,32 @@ func TestLoadEmptyString(t *testing.T) {
 	if err.Error() != expected {
 		t.Errorf("\nexpected:\n%v\ngot:\n%v", expected, err.Error())
 	}
+}
+
+func TestEventRecorderWebhookBatchingConfig(t *testing.T) {
+	cfg, err := Load(`
+route:
+  receiver: default
+receivers:
+- name: default
+event_recorder:
+  webhook_outputs:
+  - name: pipelines
+    url: https://stream-id.ingest.cloudflare.com
+    batch: true
+    http_config:
+      authorization:
+        credentials_file: pipeline-token
+`)
+	require.NoError(t, err)
+	require.Len(t, cfg.EventRecorder.WebhookOutputs, 1)
+	require.Equal(t, "pipelines", cfg.EventRecorder.WebhookOutputs[0].Name)
+	require.True(t, cfg.EventRecorder.WebhookOutputs[0].Batch)
+
+	resolveFilepaths("/etc/alertmanager", cfg)
+	auth := cfg.EventRecorder.WebhookOutputs[0].HTTPConfig.Authorization
+	require.NotNil(t, auth)
+	require.Equal(t, "/etc/alertmanager/pipeline-token", auth.CredentialsFile)
 }
 
 func TestDefaultReceiverExists(t *testing.T) {
@@ -447,6 +474,41 @@ receivers:
 	}
 }
 
+func TestRouteLabelsInvalidLabelName(t *testing.T) {
+	in := `
+route:
+  receiver: team-X-mails
+  labels:
+    "-invalid-": value
+receivers:
+- name: 'team-X-mails'
+`
+	_, err := Load(in)
+
+	expected := `invalid label name "-invalid-" in route labels`
+
+	if err == nil {
+		t.Fatalf("no error returned, expected:\n%q", expected)
+	}
+	if err.Error() != expected {
+		t.Errorf("\nexpected:\n%q\ngot:\n%q", expected, err.Error())
+	}
+}
+
+func TestRouteLabelsValidLabelName(t *testing.T) {
+	in := `
+route:
+  receiver: team-X-mails
+  labels:
+    team: team-X
+    severity: "{{ .GroupLabels.severity }}"
+receivers:
+- name: 'team-X-mails'
+`
+	_, err := Load(in)
+	require.NoError(t, err)
+}
+
 func TestRootRouteExists(t *testing.T) {
 	in := `
 receivers:
@@ -721,7 +783,7 @@ func TestEmptyFieldsAndRegex(t *testing.T) {
 				EnableHTTP2:     true,
 			},
 			ResolveTimeout: model.Duration(5 * time.Minute),
-			SMTPSmarthost:  HostPort{Host: "localhost", Port: "25"},
+			SMTPSmarthost:  amcommoncfg.HostPort{Host: "localhost", Port: "25"},
 			SMTPFrom:       "alertmanager@example.org",
 			SMTPTLSConfig: &commoncfg.TLSConfig{
 				InsecureSkipVerify: false,
@@ -767,11 +829,11 @@ func TestEmptyFieldsAndRegex(t *testing.T) {
 			{
 				Name:   "team-X-mails",
 				Labels: map[string]string{"name": "team-X-mails"},
-				EmailConfigs: []*EmailConfig{
+				EmailConfigs: []*email.EmailConfig{
 					{
 						To:         "team-X+alerts@example.org",
 						From:       "alertmanager@example.org",
-						Smarthost:  HostPort{Host: "localhost", Port: "25"},
+						Smarthost:  amcommoncfg.HostPort{Host: "localhost", Port: "25"},
 						HTML:       "{{ template \"email.default.html\" . }}",
 						RequireTLS: &boolFoo,
 						TLSConfig: &commoncfg.TLSConfig{
@@ -962,6 +1024,8 @@ func TestGlobalAndLocalSMTPPassword(t *testing.T) {
 
 	require.Equal(t, "/tmp/globaluserpassword", config.Receivers[0].EmailConfigs[0].AuthPasswordFile, "first email should use password file /tmp/globaluserpassword")
 	require.Emptyf(t, config.Receivers[0].EmailConfigs[0].AuthPassword, "password field should be empty when file provided")
+	require.Equal(t, "/tmp/globalusersecret", config.Receivers[0].EmailConfigs[0].AuthSecretFile, "first email should use secret file /tmp/globalusersecret")
+	require.Emptyf(t, config.Receivers[0].EmailConfigs[0].AuthSecret, "secret field should be empty when file provided")
 
 	require.Equal(t, "/tmp/localuser1password", config.Receivers[0].EmailConfigs[1].AuthPasswordFile, "second email should use password file /tmp/localuser1password")
 	require.Emptyf(t, config.Receivers[0].EmailConfigs[1].AuthPassword, "password field should be empty when file provided")
@@ -970,8 +1034,10 @@ func TestGlobalAndLocalSMTPPassword(t *testing.T) {
 	require.Emptyf(t, config.Receivers[0].EmailConfigs[2].AuthPasswordFile, "file field should be empty when password provided")
 
 	require.Equal(t, commoncfg.Secret("myprecious"), config.Receivers[0].EmailConfigs[3].AuthSecret, "fourth email should use secret myprecious")
+	require.Emptyf(t, config.Receivers[0].EmailConfigs[3].AuthSecretFile, "fourth email should not inherit the global secret file when a secret is provided")
 
 	require.Equal(t, "/tmp/localuser4secret", config.Receivers[0].EmailConfigs[4].AuthSecretFile, "fifth email should use secret file /tmp/localuser4secret")
+	require.Emptyf(t, config.Receivers[0].EmailConfigs[4].AuthSecret, "fifth email should not inherit the global secret when a secret file is provided")
 }
 
 func TestGroupByAll(t *testing.T) {
@@ -1015,6 +1081,34 @@ func TestVictorOpsDefaultAPIKeyFile(t *testing.T) {
 	if overrideKey != conf.Receivers[1].VictorOpsConfigs[0].APIKeyFile {
 		t.Errorf("Invalid VictorOps key_file: %s\nExpected: %s", conf.Receivers[1].VictorOpsConfigs[0].APIKeyFile, overrideKey)
 	}
+}
+
+func TestVictorOpsGlobalAndLocalAPIKey(t *testing.T) {
+	conf, err := Load(`global:
+  victorops_api_key_file: /global_file
+route:
+  receiver: test
+receivers:
+  - name: test
+    victorops_configs:
+      - routing_key: test
+        api_key: local_key`)
+	require.NoError(t, err)
+	require.Equal(t, commoncfg.Secret("local_key"), conf.Receivers[0].VictorOpsConfigs[0].APIKey)
+	require.Empty(t, conf.Receivers[0].VictorOpsConfigs[0].APIKeyFile)
+
+	conf, err = Load(`global:
+  victorops_api_key: global_key
+route:
+  receiver: test
+receivers:
+  - name: test
+    victorops_configs:
+      - routing_key: test
+        api_key_file: /local_file`)
+	require.NoError(t, err)
+	require.Empty(t, conf.Receivers[0].VictorOpsConfigs[0].APIKey)
+	require.Equal(t, "/local_file", conf.Receivers[0].VictorOpsConfigs[0].APIKeyFile)
 }
 
 func TestVictorOpsBothAPIKeyAndFile(t *testing.T) {
@@ -1129,6 +1223,32 @@ func TestOpsGenieDefaultAPIKeyFile(t *testing.T) {
 	}
 }
 
+func TestOpsGenieGlobalAndLocalAPIKey(t *testing.T) {
+	conf, err := Load(`global:
+  opsgenie_api_key_file: /global_file
+route:
+  receiver: test
+receivers:
+  - name: test
+    opsgenie_configs:
+      - api_key: local_key`)
+	require.NoError(t, err)
+	require.Equal(t, commoncfg.Secret("local_key"), conf.Receivers[0].OpsGenieConfigs[0].APIKey)
+	require.Empty(t, conf.Receivers[0].OpsGenieConfigs[0].APIKeyFile)
+
+	conf, err = Load(`global:
+  opsgenie_api_key: global_key
+route:
+  receiver: test
+receivers:
+  - name: test
+    opsgenie_configs:
+      - api_key_file: /local_file`)
+	require.NoError(t, err)
+	require.Empty(t, conf.Receivers[0].OpsGenieConfigs[0].APIKey)
+	require.Equal(t, "/local_file", conf.Receivers[0].OpsGenieConfigs[0].APIKeyFile)
+}
+
 func TestOpsGenieBothAPIKeyAndFile(t *testing.T) {
 	_, err := LoadFile("testdata/conf.opsgenie-both-file-and-apikey.yml")
 	if err == nil {
@@ -1156,7 +1276,7 @@ func TestOpsGenieDeprecatedTeamSpecified(t *testing.T) {
 	}
 
 	const expectedErr = `yaml: unmarshal errors:
-  line 16: field teams not found in type config.plain`
+  line 16: field teams not found in type opsgenie.plain`
 	if err.Error() != expectedErr {
 		t.Errorf("Expected: %s\nGot: %s", expectedErr, err.Error())
 	}
@@ -1198,8 +1318,84 @@ func TestSlackUpdateMessageWebhookURL(t *testing.T) {
 		t.Fatalf("Expected an error parsing %s: %s", "testdata/conf.slack-update-message-and-webhook", err)
 	}
 	if err.Error() != "update_message can only be used with bot tokens. api_url must be set to https://slack.com/api/chat.postMessage" {
-		t.Errorf("Expected: %s\nGot: %s", "update_message can only be used with bot tokens. api_url must be set to https://slack.com/api/chat.postMessage", err.Error())
+		t.Errorf("Expected update_message validation error, got: %s", err.Error())
 	}
+}
+
+func TestSlackUpdateMessageWithGlobalAPIURL(t *testing.T) {
+	in := `
+global:
+  slack_api_url: "https://slack.com/api/chat.postMessage"
+route:
+  receiver: foo
+receivers:
+  - name: foo
+    slack_configs:
+      - channel: bar-channel
+        update_message: true
+`
+
+	conf, err := Load(in)
+	require.NoError(t, err)
+	require.True(t, conf.Receivers[0].SlackConfigs[0].UpdateMessage)
+	require.Equal(t, "https://slack.com/api/chat.postMessage", conf.Receivers[0].SlackConfigs[0].APIURL.String())
+}
+
+func TestSlackUpdateMessageWithGlobalWebhookURL(t *testing.T) {
+	in := `
+global:
+  slack_api_url: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+route:
+  receiver: foo
+receivers:
+  - name: foo
+    slack_configs:
+      - channel: bar-channel
+        update_message: true
+`
+
+	_, err := Load(in)
+	require.EqualError(t, err, "update_message can only be used with bot tokens. api_url must be set to https://slack.com/api/chat.postMessage")
+}
+
+func TestSlackUpdateMessageWithGlobalAPIURLFile(t *testing.T) {
+	in := `
+global:
+  slack_api_url_file: /nonexistent
+route:
+  receiver: foo
+receivers:
+  - name: foo
+    slack_configs:
+      - channel: bar-channel
+        update_message: true
+`
+
+	_, err := Load(in)
+	require.EqualError(t, err, "update_message can't be used with api_url_file")
+}
+
+func TestSlackUpdateMessageWithAppTokenAndGlobalAPIURLFile(t *testing.T) {
+	in := `
+global:
+  slack_api_url_file: /nonexistent
+route:
+  receiver: foo
+receivers:
+  - name: foo
+    slack_configs:
+      - channel: bar-channel
+        app_token: xoxb-token
+        update_message: true
+`
+
+	_, err := Load(in)
+	require.NoError(t, err)
+}
+
+func TestSlackPostUpdatesToThreadWebhookURL(t *testing.T) {
+	_, err := LoadFile("testdata/conf.slack-post-updates-to-thread-and-webhook.yml")
+	require.EqualError(t, err, "post_updates_to_thread can only be used with bot tokens. api_url must be set to https://slack.com/api/chat.postMessage")
 }
 
 func TestSlackGlobalAppToken(t *testing.T) {
@@ -1386,6 +1582,42 @@ func TestRocketchatDefaultTokenFile(t *testing.T) {
 	}
 }
 
+func TestRocketchatGlobalAndLocalTokens(t *testing.T) {
+	conf, err := Load(`global:
+  rocketchat_token_file: /global_token_file
+  rocketchat_token_id_file: /global_token_id_file
+route:
+  receiver: test
+receivers:
+  - name: test
+    rocketchat_configs:
+      - token: local_token
+        token_id: local_token_id`)
+	require.NoError(t, err)
+	config := conf.Receivers[0].RocketchatConfigs[0]
+	require.Equal(t, commoncfg.Secret("local_token"), *config.Token)
+	require.Empty(t, config.TokenFile)
+	require.Equal(t, commoncfg.Secret("local_token_id"), *config.TokenID)
+	require.Empty(t, config.TokenIDFile)
+
+	conf, err = Load(`global:
+  rocketchat_token: global_token
+  rocketchat_token_id: global_token_id
+route:
+  receiver: test
+receivers:
+  - name: test
+    rocketchat_configs:
+      - token_file: /local_token_file
+        token_id_file: /local_token_id_file`)
+	require.NoError(t, err)
+	config = conf.Receivers[0].RocketchatConfigs[0]
+	require.Nil(t, config.Token)
+	require.Equal(t, "/local_token_file", config.TokenFile)
+	require.Nil(t, config.TokenID)
+	require.Equal(t, "/local_token_id_file", config.TokenIDFile)
+}
+
 func TestRocketchatDefaultIDTokenFile(t *testing.T) {
 	conf, err := LoadFile("testdata/conf.rocketchat-default-token-file.yml")
 	if err != nil {
@@ -1429,73 +1661,6 @@ func TestRocketchatNoToken(t *testing.T) {
 	}
 	if err.Error() != "no global Rocketchat Token set either inline or in a file" {
 		t.Errorf("Expected: %s\nGot: %s", "no global Rocketchat Token set either inline or in a file", err.Error())
-	}
-}
-
-func TestUnmarshalHostPort(t *testing.T) {
-	for _, tc := range []struct {
-		in string
-
-		exp     HostPort
-		jsonOut string
-		yamlOut string
-		err     bool
-	}{
-		{
-			in:  `""`,
-			exp: HostPort{},
-			yamlOut: `""
-`,
-			jsonOut: `""`,
-		},
-		{
-			in:  `"localhost:25"`,
-			exp: HostPort{Host: "localhost", Port: "25"},
-			yamlOut: `localhost:25
-`,
-			jsonOut: `"localhost:25"`,
-		},
-		{
-			in:  `":25"`,
-			exp: HostPort{Host: "", Port: "25"},
-			yamlOut: `:25
-`,
-			jsonOut: `":25"`,
-		},
-		{
-			in:  `"localhost"`,
-			err: true,
-		},
-		{
-			in:  `"localhost:"`,
-			err: true,
-		},
-		{
-			in:  `"[fd12:3456:789a::1]:25"`,
-			exp: HostPort{Host: "fd12:3456:789a::1", Port: "25"},
-			yamlOut: `'[fd12:3456:789a::1]:25'
-`,
-			jsonOut: `"[fd12:3456:789a::1]:25"`,
-		},
-	} {
-		t.Run(tc.in, func(t *testing.T) {
-			hp := HostPort{}
-			err := yaml.Unmarshal([]byte(tc.in), &hp)
-			if tc.err {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.exp, hp)
-
-			b, err := yaml.Marshal(&hp)
-			require.NoError(t, err)
-			require.Equal(t, tc.yamlOut, string(b))
-
-			b, err = json.Marshal(&hp)
-			require.NoError(t, err)
-			require.Equal(t, tc.jsonOut, string(b))
-		})
 	}
 }
 
@@ -1760,5 +1925,105 @@ func TestMattermostNoWebhookURL(t *testing.T) {
 	}
 	if err.Error() != "missing webhook_url or webhook_url_file on mattermost_config" {
 		t.Errorf("Expected: %s\nGot: %s", "missing webhook_url or webhook_url_file on mattermost_config", err.Error())
+	}
+}
+
+// TestMSTeamsV2GlobalProxyInheritedWhenNoLocalHTTPConfig checks that the global
+// proxy_url is used when the receiver has no http_config set.
+func TestMSTeamsV2GlobalProxyInheritedWhenNoLocalHTTPConfig(t *testing.T) {
+	in := `
+global:
+  http_config:
+    proxy_url: "http://proxy.example.com:3128"
+
+route:
+  receiver: teams
+
+receivers:
+- name: teams
+  msteamsv2_configs:
+  - webhook_url: "https://example.webhook.office.com/webhookb2/test"
+`
+	cfg, err := Load(in)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	rc := cfg.Receivers[0].MSTeamsV2Configs[0]
+	if rc.HTTPConfig == nil {
+		t.Fatal("expected HTTPConfig to be non-nil")
+	}
+	if rc.HTTPConfig.ProxyURL.URL == nil {
+		t.Fatal("expected global proxy_url to be inherited")
+	}
+	if got := rc.HTTPConfig.ProxyURL.String(); got != "http://proxy.example.com:3128" {
+		t.Errorf("expected proxy_url %q, got %q", "http://proxy.example.com:3128", got)
+	}
+}
+
+// TestMSTeamsV2GlobalProxyInheritedWhenPartialHTTPConfig checks that the global
+// proxy_url is used when the receiver sets a partial http_config with no proxy.
+func TestMSTeamsV2GlobalProxyInheritedWhenPartialHTTPConfig(t *testing.T) {
+	in := `
+global:
+  http_config:
+    proxy_url: "http://proxy.example.com:3128"
+
+route:
+  receiver: teams
+
+receivers:
+- name: teams
+  msteamsv2_configs:
+  - webhook_url: "https://example.webhook.office.com/webhookb2/test"
+    http_config:
+      follow_redirects: true
+`
+	cfg, err := Load(in)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	rc := cfg.Receivers[0].MSTeamsV2Configs[0]
+	if rc.HTTPConfig == nil {
+		t.Fatal("expected HTTPConfig to be non-nil")
+	}
+	if rc.HTTPConfig.ProxyURL.URL == nil {
+		t.Fatal("expected global proxy_url to be inherited into partial http_config")
+	}
+	if got := rc.HTTPConfig.ProxyURL.String(); got != "http://proxy.example.com:3128" {
+		t.Errorf("expected proxy_url %q, got %q", "http://proxy.example.com:3128", got)
+	}
+}
+
+// TestMSTeamsV2LocalProxyTakesPrecedence checks that a receiver-level proxy_url
+// is not overwritten by the global one.
+func TestMSTeamsV2LocalProxyTakesPrecedence(t *testing.T) {
+	in := `
+global:
+  http_config:
+    proxy_url: "http://global-proxy.example.com:3128"
+
+route:
+  receiver: teams
+
+receivers:
+- name: teams
+  msteamsv2_configs:
+  - webhook_url: "https://example.webhook.office.com/webhookb2/test"
+    http_config:
+      proxy_url: "http://local-proxy.example.com:8080"
+`
+	cfg, err := Load(in)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	rc := cfg.Receivers[0].MSTeamsV2Configs[0]
+	if rc.HTTPConfig.ProxyURL.URL == nil {
+		t.Fatal("expected proxy_url to be set")
+	}
+	if got := rc.HTTPConfig.ProxyURL.String(); got != "http://local-proxy.example.com:8080" {
+		t.Errorf("expected local proxy_url %q, got %q", "http://local-proxy.example.com:8080", got)
 	}
 }
