@@ -1,3 +1,4 @@
-[submodule "promu"]
-	path = promu
-	url = https://github.com/prometheus/promu
+[submodule "openshift-prometheus-alertmanager"]
+	path = openshift-prometheus-alertmanager
+	url = https://github.com/openshift/prometheus-alertmanager.git
+	branch = release-5.1

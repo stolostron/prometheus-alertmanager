@@ -4,24 +4,32 @@
 FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.26-rhel9 AS builder
 
 WORKDIR /workspace
-COPY . .
 
-RUN cd promu && CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime go build -mod=mod -o /cachi2/output/deps/gomod/bin/promu
+# Source is imported via the openshift-prometheus-alertmanager submodule, which
+# tracks https://github.com/openshift/prometheus-alertmanager. Bump the submodule
+# reference rather than editing the source here.
+COPY openshift-prometheus-alertmanager/ .
 
-WORKDIR /workspace
-# adding the cgo flag here to not break the architecture CI builds
-RUN go mod vendor && CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime /cachi2/output/deps/gomod/bin/promu -c .promu-cgo.yml build -v --cgo --prefix ./
+ENV GOFLAGS=""
+
+
+RUN CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime go build -mod=vendor \
+      -tags 'netgo,timetzdata' \
+      -ldflags "-X github.com/prometheus/common/version.Version=$(cat VERSION)" \
+      -o amtool ./cmd/amtool && \
+    CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime go build -mod=vendor \
+      -tags 'netgo,timetzdata' \
+      -ldflags "-X github.com/prometheus/common/version.Version=$(cat VERSION)" \
+      -o alertmanager ./cmd/alertmanager
 
 FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest
 
 COPY --from=builder /workspace/amtool /bin/amtool
 COPY --from=builder /workspace/alertmanager /bin/alertmanager
 COPY --from=builder /workspace/examples/ha/alertmanager.yml /etc/alertmanager/alertmanager.yml
+COPY --from=builder /workspace/template /alertmanager/template/
 
-RUN mkdir -p /alertmanager && \
-    chown -R nobody:nobody etc/alertmanager /alertmanager
-
-COPY template /alertmanager/template/
+RUN mkdir -p /alertmanager && chown -R nobody:nobody /etc/alertmanager /alertmanager
 
 USER       nobody
 EXPOSE     9093
@@ -33,7 +41,7 @@ CMD        [ "--config.file=/etc/alertmanager/alertmanager.yml", \
 
 LABEL com.redhat.component="prometheus-alertmanager" \
   name="rhacm2/prometheus-alertmanager-rhel9" \
-  cpe="cpe:/a:redhat:acm:5.0::el9" \
+  cpe="cpe:/a:redhat:acm:5.1::el9" \
   summary="prometheus-alertmanager" \
   io.openshift.expose-services="" \
   io.openshift.tags="data,images" \
