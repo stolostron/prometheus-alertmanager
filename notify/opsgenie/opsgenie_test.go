@@ -30,15 +30,14 @@ import (
 
 	amcommoncfg "github.com/prometheus/alertmanager/config/common"
 
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/notify/test"
-	"github.com/prometheus/alertmanager/types"
 )
 
 func TestOpsGenieRetry(t *testing.T) {
 	notifier, err := New(
-		&config.OpsGenieConfig{
+		&OpsGenieConfig{
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
 		},
 		test.CreateTmpl(t),
@@ -59,7 +58,7 @@ func TestOpsGenieRedactedURL(t *testing.T) {
 
 	key := "key"
 	notifier, err := New(
-		&config.OpsGenieConfig{
+		&OpsGenieConfig{
 			APIURL:     &amcommoncfg.URL{URL: u},
 			APIKey:     commoncfg.Secret(key),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
@@ -84,7 +83,7 @@ func TestGettingOpsGegineApikeyFromFile(t *testing.T) {
 	require.NoError(t, err, "writing to temp file failed")
 
 	notifier, err := New(
-		&config.OpsGenieConfig{
+		&OpsGenieConfig{
 			APIURL:     &amcommoncfg.URL{URL: u},
 			APIKeyFile: f.Name(),
 			HTTPConfig: &commoncfg.HTTPClientConfig{},
@@ -107,21 +106,21 @@ func TestOpsGenie(t *testing.T) {
 
 	for _, tc := range []struct {
 		title string
-		cfg   *config.OpsGenieConfig
+		cfg   *OpsGenieConfig
 
 		expectedEmptyAlertBody string
 		expectedBody           string
 	}{
 		{
 			title: "config without details",
-			cfg: &config.OpsGenieConfig{
+			cfg: &OpsGenieConfig{
 				NotifierConfig: amcommoncfg.NotifierConfig{
 					VSendResolved: true,
 				},
 				Message:     `{{ .CommonLabels.Message }}`,
 				Description: `{{ .CommonLabels.Description }}`,
 				Source:      `{{ .CommonLabels.Source }}`,
-				Responders: []config.OpsGenieConfigResponder{
+				Responders: []OpsGenieConfigResponder{
 					{
 						Name: `{{ .CommonLabels.ResponderName1 }}`,
 						Type: `{{ .CommonLabels.ResponderType1 }}`,
@@ -147,7 +146,7 @@ func TestOpsGenie(t *testing.T) {
 		},
 		{
 			title: "config with details",
-			cfg: &config.OpsGenieConfig{
+			cfg: &OpsGenieConfig{
 				NotifierConfig: amcommoncfg.NotifierConfig{
 					VSendResolved: true,
 				},
@@ -157,7 +156,7 @@ func TestOpsGenie(t *testing.T) {
 				Details: map[string]string{
 					"Description": `adjusted {{ .CommonLabels.Description }}`,
 				},
-				Responders: []config.OpsGenieConfigResponder{
+				Responders: []OpsGenieConfigResponder{
 					{
 						Name: `{{ .CommonLabels.ResponderName1 }}`,
 						Type: `{{ .CommonLabels.ResponderType1 }}`,
@@ -183,7 +182,7 @@ func TestOpsGenie(t *testing.T) {
 		},
 		{
 			title: "config with multiple teams",
-			cfg: &config.OpsGenieConfig{
+			cfg: &OpsGenieConfig{
 				NotifierConfig: amcommoncfg.NotifierConfig{
 					VSendResolved: true,
 				},
@@ -193,7 +192,7 @@ func TestOpsGenie(t *testing.T) {
 				Details: map[string]string{
 					"Description": `adjusted {{ .CommonLabels.Description }}`,
 				},
-				Responders: []config.OpsGenieConfigResponder{
+				Responders: []OpsGenieConfigResponder{
 					{
 						Name: `{{ .CommonLabels.ResponderName3 }}`,
 						Type: `{{ .CommonLabels.ResponderType3 }}`,
@@ -222,12 +221,10 @@ func TestOpsGenie(t *testing.T) {
 			expectedURL, _ := url.Parse("https://opsgenie/apiv2/alerts")
 
 			// Empty alert.
-			alert1 := &types.Alert{
-				Alert: model.Alert{
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
-				},
-			}
+			alert1 := alert.New(model.Alert{
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false)
 
 			req, retry, err := notifier.createRequests(ctx, alert1)
 			require.NoError(t, err)
@@ -238,28 +235,26 @@ func TestOpsGenie(t *testing.T) {
 			require.Equal(t, tc.expectedEmptyAlertBody, readBody(t, req[0]))
 
 			// Fully defined alert.
-			alert2 := &types.Alert{
-				Alert: model.Alert{
-					Labels: model.LabelSet{
-						"Message":        "message",
-						"Description":    "description",
-						"Source":         "http://prometheus",
-						"ResponderName1": "TeamA",
-						"ResponderType1": "team",
-						"ResponderName2": "EscalationA",
-						"ResponderType2": "escalation",
-						"ResponderName3": "TeamA,TeamB",
-						"ResponderType3": "teams",
-						"Tags":           "tag1,tag2",
-						"Note":           "this is a note",
-						"Priority":       "P1",
-						"Entity":         "test-domain",
-						"Actions":        "doThis,doThat",
-					},
-					StartsAt: time.Now(),
-					EndsAt:   time.Now().Add(time.Hour),
+			alert2 := alert.New(model.Alert{
+				Labels: model.LabelSet{
+					"Message":        "message",
+					"Description":    "description",
+					"Source":         "http://prometheus",
+					"ResponderName1": "TeamA",
+					"ResponderType1": "team",
+					"ResponderName2": "EscalationA",
+					"ResponderType2": "escalation",
+					"ResponderName3": "TeamA,TeamB",
+					"ResponderType3": "teams",
+					"Tags":           "tag1,tag2",
+					"Note":           "this is a note",
+					"Priority":       "P1",
+					"Entity":         "test-domain",
+					"Actions":        "doThis,doThat",
 				},
-			}
+				StartsAt: time.Now(),
+				EndsAt:   time.Now().Add(time.Hour),
+			}, time.Time{}, false)
 			req, retry, err = notifier.createRequests(ctx, alert2)
 			require.NoError(t, err)
 			require.True(t, retry)
@@ -279,9 +274,9 @@ func TestOpsGenieWithUpdate(t *testing.T) {
 	u, err := url.Parse("https://test-opsgenie-url")
 	require.NoError(t, err)
 	tmpl := test.CreateTmpl(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
 	ctx = notify.WithGroupKey(ctx, "1")
-	opsGenieConfigWithUpdate := config.OpsGenieConfig{
+	opsGenieConfigWithUpdate := OpsGenieConfig{
 		Message:      `{{ .CommonLabels.Message }}`,
 		Description:  `{{ .CommonLabels.Description }}`,
 		UpdateAlerts: true,
@@ -290,18 +285,16 @@ func TestOpsGenieWithUpdate(t *testing.T) {
 		HTTPConfig:   &commoncfg.HTTPClientConfig{},
 	}
 	notifierWithUpdate, err := New(&opsGenieConfigWithUpdate, tmpl, promslog.NewNopLogger())
-	alert := &types.Alert{
-		Alert: model.Alert{
-			StartsAt: time.Now(),
-			EndsAt:   time.Now().Add(time.Hour),
-			Labels: model.LabelSet{
-				"Message":     "new message",
-				"Description": "new description",
-			},
+	alrt := alert.New(model.Alert{
+		StartsAt: time.Now(),
+		EndsAt:   time.Now().Add(time.Hour),
+		Labels: model.LabelSet{
+			"Message":     "new message",
+			"Description": "new description",
 		},
-	}
+	}, time.Time{}, false)
 	require.NoError(t, err)
-	requests, retry, err := notifierWithUpdate.createRequests(ctx, alert)
+	requests, retry, err := notifierWithUpdate.createRequests(ctx, alrt)
 	require.NoError(t, err)
 	require.True(t, retry)
 	require.Len(t, requests, 3)
@@ -319,6 +312,12 @@ func TestOpsGenieWithUpdate(t *testing.T) {
 	require.JSONEq(t, `{"message":"new message"}`, body1)
 	require.Equal(t, requests[2].URL.String(), fmt.Sprintf("https://test-opsgenie-url/v2/alerts/%s/description?identifierType=alias", alias))
 	require.JSONEq(t, `{"description":"new description"}`, body2)
+
+	// Cancelling the caller's context must cancel every request it created.
+	cancel()
+	for i, req := range requests {
+		require.ErrorIs(t, req.Context().Err(), context.Canceled, "request %d does not use the caller's context", i)
+	}
 }
 
 func TestOpsGenieApiKeyFile(t *testing.T) {
@@ -327,7 +326,7 @@ func TestOpsGenieApiKeyFile(t *testing.T) {
 	tmpl := test.CreateTmpl(t)
 	ctx := context.Background()
 	ctx = notify.WithGroupKey(ctx, "1")
-	opsGenieConfigWithUpdate := config.OpsGenieConfig{
+	opsGenieConfigWithUpdate := OpsGenieConfig{
 		APIKeyFile: `./api_key_file`,
 		APIURL:     &amcommoncfg.URL{URL: u},
 		HTTPConfig: &commoncfg.HTTPClientConfig{},

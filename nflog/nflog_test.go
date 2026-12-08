@@ -21,11 +21,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/prometheus/alertmanager/nflog/nflogpb"
 
-	"github.com/coder/quartz"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -34,8 +34,7 @@ import (
 )
 
 func TestLogGC(t *testing.T) {
-	mockClock := quartz.NewMock(t)
-	now := mockClock.Now()
+	now := time.Now()
 	// We only care about key names and expiration timestamps.
 	newEntry := func(ts time.Time) *pb.MeshEntry {
 		return &pb.MeshEntry{
@@ -49,7 +48,6 @@ func TestLogGC(t *testing.T) {
 			"a2": newEntry(now.Add(time.Second)),
 			"a3": newEntry(now.Add(-time.Second)),
 		},
-		clock:   mockClock,
 		metrics: newMetrics(prometheus.NewRegistry()),
 	}
 	n, err := l.GC()
@@ -64,8 +62,7 @@ func TestLogGC(t *testing.T) {
 
 func TestLogSnapshot(t *testing.T) {
 	// Check whether storing and loading the snapshot is symmetric.
-	mockClock := quartz.NewMock(t)
-	now := mockClock.Now().UTC()
+	now := time.Now().UTC()
 
 	cases := []struct {
 		entries []*pb.MeshEntry
@@ -139,46 +136,54 @@ func TestLogSnapshot(t *testing.T) {
 }
 
 func TestWithMaintenance_SupportsCustomCallback(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "snapshot")
-	require.NoError(t, err, "creating temp file failed")
-	stopc := make(chan struct{})
-	reg := prometheus.NewPedanticRegistry()
-	opts := Options{
-		Metrics:      reg,
-		SnapshotFile: f.Name(),
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "snapshot")
+		require.NoError(t, err, "creating temp file failed")
+		stopc := make(chan struct{})
+		reg := prometheus.NewPedanticRegistry()
+		opts := Options{
+			Metrics:      reg,
+			SnapshotFile: f.Name(),
+		}
 
-	l, err := New(opts)
-	clock := quartz.NewMock(t)
-	l.clock = clock
-	require.NoError(t, err)
+		l, err := New(opts)
+		require.NoError(t, err)
 
-	var calls atomic.Int32
-	var wg sync.WaitGroup
+		var calls atomic.Int32
+		var wg sync.WaitGroup
 
-	wg.Go(func() {
-		l.Maintenance(100*time.Millisecond, f.Name(), stopc, func() (int64, error) {
-			calls.Add(1)
-			return 0, nil
+		wg.Go(func() {
+			l.Maintenance(100*time.Millisecond, f.Name(), stopc, func() (int64, error) {
+				calls.Add(1)
+				return 0, nil
+			})
 		})
-	})
-	gosched()
+		stopped := false
+		defer func() {
+			if !stopped {
+				close(stopc)
+				wg.Wait()
+			}
+		}()
+		synctest.Wait()
 
-	// Before the first tick, no maintenance executed.
-	clock.Advance(99 * time.Millisecond)
-	require.EqualValues(t, 0, calls.Load())
+		// Before the first tick, no maintenance executed.
+		time.Sleep(99 * time.Millisecond)
+		require.EqualValues(t, 0, calls.Load())
 
-	// Tick once.
-	clock.Advance(1 * time.Millisecond)
-	require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, time.Second)
+		// Tick once.
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load())
 
-	// Stop the maintenance loop. We should get exactly one more execution of the maintenance func.
-	close(stopc)
-	wg.Wait()
+		// Stop the maintenance loop. We should get exactly one more execution of the maintenance func.
+		close(stopc)
+		wg.Wait()
+		stopped = true
 
-	require.EqualValues(t, 2, calls.Load())
-	// Check the maintenance metrics.
-	require.NoError(t, testutil.GatherAndCompare(reg, bytes.NewBufferString(`
+		require.EqualValues(t, 2, calls.Load())
+		// Check the maintenance metrics.
+		require.NoError(t, testutil.GatherAndCompare(reg, bytes.NewBufferString(`
 # HELP alertmanager_nflog_maintenance_errors_total How many maintenances were executed for the notification log that failed.
 # TYPE alertmanager_nflog_maintenance_errors_total counter
 alertmanager_nflog_maintenance_errors_total 0
@@ -186,6 +191,7 @@ alertmanager_nflog_maintenance_errors_total 0
 # TYPE alertmanager_nflog_maintenance_total counter
 alertmanager_nflog_maintenance_total 2
 `), "alertmanager_nflog_maintenance_total", "alertmanager_nflog_maintenance_errors_total"))
+	})
 }
 
 func TestReplaceFile(t *testing.T) {
@@ -217,8 +223,7 @@ func TestReplaceFile(t *testing.T) {
 }
 
 func TestStateMerge(t *testing.T) {
-	mockClock := quartz.NewMock(t)
-	now := mockClock.Now()
+	now := time.Now()
 
 	// We only care about key names and timestamps for the
 	// merging logic.
@@ -279,8 +284,7 @@ func TestStateMerge(t *testing.T) {
 
 func TestStateDataCoding(t *testing.T) {
 	// Check whether encoding and decoding the data is symmetric.
-	mockClock := quartz.NewMock(t)
-	now := mockClock.Now().UTC()
+	now := time.Now().UTC()
 
 	cases := []struct {
 		entries []*pb.MeshEntry
@@ -363,8 +367,9 @@ func TestQuery(t *testing.T) {
 	// existing entry
 	firingAlerts := []uint64{1, 2, 3}
 	resolvedAlerts := []uint64{4, 5}
+	mutedAlerts := []uint64{6, 7}
 
-	err = nl.Log(recv, "key", firingAlerts, resolvedAlerts, nil, 0)
+	err = nl.Log(recv, "key", firingAlerts, resolvedAlerts, mutedAlerts, nil, 0)
 	require.NoError(t, err, "logging notification failed")
 
 	entries, err := nl.Query(QGroupKey("key"), QReceiver(recv))
@@ -372,6 +377,85 @@ func TestQuery(t *testing.T) {
 	entry := entries[0]
 	require.Equal(t, firingAlerts, entry.FiringAlerts)
 	require.Equal(t, resolvedAlerts, entry.ResolvedAlerts)
+	require.Equal(t, mutedAlerts, entry.MutedAlerts)
+}
+
+// TestLogMutedAlerts checks that muted alerts survive a round trip through the
+// wire format, and that an entry logged without them decodes with the field
+// unset, as it does for an entry written by a peer that does not know the
+// field.
+func TestLogMutedAlerts(t *testing.T) {
+	now := time.Now().UTC()
+
+	cases := []struct {
+		name  string
+		muted []uint64
+	}{
+		{name: "with muted alerts", muted: []uint64{6, 7}},
+		{name: "without muted alerts", muted: nil},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := state{
+				"key:abc/test/1": &pb.MeshEntry{
+					Entry: &pb.Entry{
+						GroupKey:       []byte("key"),
+						Receiver:       &pb.Receiver{GroupName: "abc", Integration: "test", Idx: 1},
+						Timestamp:      timestamppb.New(now),
+						FiringAlerts:   []uint64{1, 2, 3},
+						ResolvedAlerts: []uint64{4, 5},
+						MutedAlerts:    c.muted,
+					},
+					ExpiresAt: timestamppb.New(now.Add(time.Minute)),
+				},
+			}
+
+			msg, err := in.MarshalBinary()
+			require.NoError(t, err)
+
+			out, err := decodeState(bytes.NewReader(msg))
+			require.NoError(t, err, "decoding message failed")
+
+			for id, expected := range in {
+				actual, ok := out[id]
+				require.True(t, ok, "entry %s missing from decoded state", id)
+				require.True(t, proto.Equal(expected, actual), "entry %s mismatch after decoding", id)
+				require.Equal(t, c.muted, actual.Entry.MutedAlerts)
+			}
+		})
+	}
+}
+
+// TestStateMergeMutedAlerts checks that merging stays timestamp-based: the
+// newer entry replaces the older one wholesale, muted alerts included, with no
+// per-field merging of the alert lists.
+func TestStateMergeMutedAlerts(t *testing.T) {
+	now := time.Now()
+
+	newEntry := func(ts time.Time, muted []uint64) *pb.MeshEntry {
+		return &pb.MeshEntry{
+			Entry: &pb.Entry{
+				Timestamp:   timestamppb.New(ts),
+				GroupKey:    []byte("key"),
+				Receiver:    &pb.Receiver{GroupName: "a1", Idx: 1, Integration: "integr"},
+				MutedAlerts: muted,
+			},
+			ExpiresAt: timestamppb.New(now.Add(time.Minute)),
+		}
+	}
+
+	const key = "key:a1/integr/1"
+
+	// A newer entry without muted alerts replaces an older one that has them.
+	res := state{key: newEntry(now, []uint64{1, 2})}
+	res.merge(newEntry(now.Add(time.Minute), nil), now)
+	require.Empty(t, res[key].Entry.MutedAlerts)
+
+	// An older entry is dropped, so its muted alerts do not resurface.
+	res = state{key: newEntry(now, nil)}
+	res.merge(newEntry(now.Add(-time.Minute), []uint64{1, 2}), now)
+	require.Empty(t, res[key].Entry.MutedAlerts)
 }
 
 func TestStateDecodingError(t *testing.T) {
@@ -383,10 +467,4 @@ func TestStateDecodingError(t *testing.T) {
 
 	_, err = decodeState(bytes.NewReader(msg))
 	require.Equal(t, ErrInvalidState, err)
-}
-
-// runtime.Gosched() does not "suspend" the current goroutine so there's no guarantee that the main goroutine won't
-// be able to continue. For more see https://pkg.go.dev/runtime#Gosched.
-func gosched() {
-	time.Sleep(1 * time.Millisecond)
 }

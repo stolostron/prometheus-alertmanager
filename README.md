@@ -191,6 +191,12 @@ The v2 `/status` endpoint would be `/api/v2/status`. If `--web.route-prefix` is 
 prefixed with that as well, so `--web.route-prefix=/alertmanager/` would
 relate to `/alertmanager/api/v2/status`.
 
+The experimental ConnectRPC API serves Connect and gRPC-Web under the route-prefix-aware `/api/`
+path and native gRPC, health, and reflection at the server root. The listener accepts native gRPC
+over exporter-toolkit TLS with HTTP/2 ALPN and over plaintext h2c. Because h2c provides neither
+encryption nor peer authentication, expose a plaintext listener only on a trusted network or behind
+a trusted TLS-terminating proxy; use `--web.config.file` to configure TLS for direct exposure.
+
 ## amtool
 
 `amtool` is a cli tool for interacting with the Alertmanager API. It is bundled with all releases of Alertmanager.
@@ -327,7 +333,7 @@ and it prints out all receivers the alert would match ordered and separated by `
 Example of usage:
 ```
 # View routing tree of remote Alertmanager
-$ amtool config routes --alertmanager.url=http://localhost:9090
+$ amtool config routes --alertmanager.url=http://localhost:9093
 
 # Test if alert matches expected receiver
 $ amtool config routes test --config.file=doc/examples/simple.yml --tree --verify.receivers=team-X-pager service=database owner=team-X
@@ -404,6 +410,11 @@ To contribute to the user interface, refer to [ui/app/CONTRIBUTING.md](ui/app/CO
 ## Architecture
 
 ![](doc/arch.svg)
+
+This diagram shows how incoming alerts are grouped, routed, and delivered to
+configured receivers. See the
+[Alertmanager architecture overview](docs/alertmanager.md#architecture) for
+details.
 
 ## License
 
