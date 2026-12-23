@@ -31,7 +31,7 @@ import (
 
 	"github.com/coder/quartz"
 	uuid "github.com/gofrs/uuid"
-	"github.com/matttproud/golang_protobuf_extensions/pbutil"
+	"github.com/matttproud/golang_protobuf_extensions/v2/pbutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
