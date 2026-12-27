@@ -43,7 +43,7 @@ require (
 	golang.org/x/net v0.56.0
 	golang.org/x/text v0.38.0
 	golang.org/x/tools v0.45.0
-	gopkg.in/telebot.v3 v3.2.1
+	gopkg.in/telebot.v4 v4.0.1
 	gopkg.in/yaml.v2 v2.4.0
 )
 
